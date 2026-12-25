@@ -42,12 +42,9 @@ class MarkerScanner:
                 text = path.read_text(encoding='utf-8', errors='ignore')
             except OSError:
                 continue
-            stripped = self._remove_comments(text)
+            stripped = strip_comments(text)
             for line_number, line in enumerate(stripped.splitlines(), start=1):
                 for match in MARKER_RE.finditer(line):
                     variable = ensure_valid_token(match.group(1))
                     occurrences.append(MarkerOccurrence(variable, path, line_number, match.group(0)))
         return occurrences
-
-    def _remove_comments(self, text: str) -> str:
-        return strip_comments(text)

@@ -40,11 +40,9 @@ class MonitorTab(QWidget):
         self._plotted_count_by_eq: dict[str, int] = defaultdict(int)
         self._last_plotted_time_by_eq: dict[str, float] = {}
         self._pending_preview_point: dict[str, tuple[float, float] | None] = {}
-        self._active_log_path = ''
         self._active_log_name = ''
         self._dirty_table = False
         self._dirty_plot = False
-        self._dirty_selector = False
         self._active = False
         self._plot_enabled: dict[str, bool] = {}
         self._plot_checkboxes: dict[str, QCheckBox] = {}
@@ -78,7 +76,7 @@ class MonitorTab(QWidget):
         layout.addWidget(self.selector_scroll)
         layout.addWidget(self.canvas)
         layout.addWidget(self.residual_table)
-        self._init_plot()
+        self._refresh_plot()
 
     def set_plot_config(self, time_stride: float, iteration_stride: int) -> None:
         self._plot_time_stride = max(0.0, float(time_stride))
@@ -93,15 +91,6 @@ class MonitorTab(QWidget):
 
     def _using_time_axis(self) -> bool:
         return self._plot_time_stride > 0
-
-    def _init_plot(self) -> None:
-        self.ax.clear()
-        self.ax.set_title('Resíduos da run atual')
-        self.ax.set_xlabel('Time (s)' if self._using_time_axis() else 'Amostra/iteração exibida')
-        self.ax.set_ylabel('Initial residual')
-        self.ax.set_yscale('log')
-        self.ax.grid(True, which='both', alpha=0.3)
-        self.canvas.draw_idle()
 
     def set_active(self, active: bool) -> None:
         self._active = active
@@ -128,7 +117,6 @@ class MonitorTab(QWidget):
         self.flush_cached_residuals()
         self.command_label.setText(f'Comando atual: {command_label}')
         self.log_label.setText(f'Log atual: {Path(log_path).name if log_path not in {"-", ""} else log_path}')
-        self._active_log_path = log_path
         self._active_log_name = Path(log_path).name if log_path not in {'-', ''} else ''
         self._latest_residuals.clear()
         self._residual_history.clear()
@@ -139,7 +127,6 @@ class MonitorTab(QWidget):
         self._pending_preview_point.clear()
         self._plot_enabled.clear()
         self._clear_plot_checkboxes()
-        self._dirty_selector = True
         self._dirty_table = True
         self._dirty_plot = True
         self.residual_table.setRowCount(0)
@@ -163,7 +150,6 @@ class MonitorTab(QWidget):
         self.selector_layout.insertWidget(max(0, self.selector_layout.count() - 1), checkbox)
         self._plot_checkboxes[equation] = checkbox
         self._plot_enabled[equation] = False
-        self._dirty_selector = True
 
     def _on_plot_toggle(self, equation: str, checked: bool) -> None:
         self._plot_enabled[equation] = checked

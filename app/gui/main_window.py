@@ -8,7 +8,7 @@ from PySide6.QtCore import QObject, QThread, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QLabel, QMainWindow, QMessageBox, QTabWidget, QVBoxLayout, QWidget
 
-from app.core.campaign_manager import CampaignManager
+from app.core.campaign_manager import CampaignManager, KNOWN_SOLVERS
 from app.gui.tabs_execution import ExecutionTab
 from app.gui.tabs_monitor import MonitorTab
 from app.gui.tabs_project import ProjectTab
@@ -111,8 +111,6 @@ class MainWindow(QMainWindow):
         self.execution_tab.open_all_requested.connect(self.open_all_cases_in_paraview)
         self.settings_tab.probe_button.clicked.connect(self.probe_openfoam_environment)
 
-        self._apply_suggested_activation_if_empty()
-
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.worker_thread is not None and self.worker_thread.isRunning():
             self.manager.stop(blocking=True)
@@ -122,14 +120,6 @@ class MainWindow(QMainWindow):
                 self.worker_thread.wait(1000)
         event.accept()
 
-    def _apply_suggested_activation_if_empty(self) -> None:
-        current = self.settings_tab.activation_command.text().strip()
-        if not current:
-            suggested = self.manager.runner.environment.suggested_activation_command()
-            if suggested:
-                self.settings_tab.activation_command.setText(suggested)
-                self.settings_tab.activation_enabled.setChecked(True)
-
     def _multiline_commands(self, text: str) -> list[str]:
         return [line.strip() for line in text.splitlines() if line.strip()]
 
@@ -138,9 +128,8 @@ class MainWindow(QMainWindow):
         first_cmd_tokens = stage_commands[0].split() if stage_commands else []
         default_solver = 'foamRun'
         if first_cmd_tokens:
-            known_solvers = {'foamRun', 'simpleFoam', 'pimpleFoam', 'interFoam', 'icoFoam', 'rhoPimpleFoam', 'buoyantPimpleFoam'}
             for tok in first_cmd_tokens:
-                if tok in known_solvers:
+                if tok in KNOWN_SOLVERS:
                     default_solver = tok
                     break
             else:
@@ -166,10 +155,7 @@ class MainWindow(QMainWindow):
         )
 
     def _on_tab_changed(self, index: int) -> None:
-        if not hasattr(self, 'tabs'):
-            return
         current = self.tabs.widget(index)
-        self.execution_tab.set_active(current is self.execution_tab)
         self.monitor_tab.set_active(current is self.monitor_tab)
 
     def validate_project(self) -> None:

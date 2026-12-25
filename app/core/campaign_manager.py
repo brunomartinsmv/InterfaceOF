@@ -8,18 +8,29 @@ from typing import Any
 import pandas as pd
 
 from app.core.case_builder import CaseBuilder
+from app.core.environment_adapter import find_executable_token_index
+from app.core.marker_scanner import strip_comments
 from app.core.metadata_writer import MetadataWriter
 from app.core.parameter_loader import LoadedParameters, ParameterLoader
 from app.core.paraview_launcher import ParaViewLauncher
 from app.core.preflight_validator import PreflightReport, PreflightValidator
 from app.core.runner import Runner
-from app.core.scheduler import Scheduler
 from app.core.summary_writer import SummaryWriter
 from app.core.template_engine import TemplateEngine
 from app.models.project_config import ProjectConfig
 from app.models.run_status import RunStatus
 from app.utils.file_ops import ensure_dir, write_json
 from app.utils.paths import build_campaign_paths
+
+KNOWN_SOLVERS = {
+    'foamRun',
+    'simpleFoam',
+    'pimpleFoam',
+    'interFoam',
+    'icoFoam',
+    'rhoPimpleFoam',
+    'buoyantPimpleFoam',
+}
 
 
 def read_controldict_endtime(case_dir: Path) -> float | None:
@@ -31,12 +42,7 @@ def read_controldict_endtime(case_dir: Path) -> float | None:
         content = control_dict.read_text(encoding='utf-8')
     except OSError:
         return None
-    comment_re = re.compile(r'(/\*.*?\*/|//[^\n]*)', flags=re.DOTALL)
-
-    def _mask_comment(m: re.Match) -> str:
-        return ''.join('\n' if c == '\n' else ' ' for c in m.group(0))
-
-    clean = comment_re.sub(_mask_comment, content)
+    clean = strip_comments(content)
     match = re.search(r'(?m)^\s*endTime\b\s*([^;]+);', clean)
     if match:
         try:
@@ -56,12 +62,7 @@ def update_controldict_for_stage(case_dir: Path, target_time: float, start_from_
     except OSError:
         return False
 
-    comment_re = re.compile(r'(/\*.*?\*/|//[^\n]*)', flags=re.DOTALL)
-
-    def _mask_comment(m: re.Match) -> str:
-        return ''.join('\n' if c == '\n' else ' ' for c in m.group(0))
-
-    masked = comment_re.sub(_mask_comment, content)
+    masked = strip_comments(content)
 
     replacements: list[tuple[int, int, str]] = []
 
@@ -133,36 +134,11 @@ def _replace_solver_in_command(cmd: str, solver_override: str) -> str:
     if not tokens:
         return solver_override
 
-    wrappers = {'mpirun', 'mpiexec', 'srun', 'runApplication', 'runParallel', 'time', 'env'}
-    wrapper_flags_with_val = {
-        '-np', '-n', '-N', '-c', '--nprocs', '-nprocs',
-        '-x', '-env', '--env',
-        '--bind-to', '--map-by', '--rank-by',
-        '-hostfile', '--hostfile', '-machinefile', '--machinefile',
-        '-H', '-host', '--host',
-        '-wd', '-wdir', '-path',
-    }
-
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if '=' in tok and not tok.startswith('-'):
-            idx += 1
-        elif Path(tok).name in wrappers or tok in wrappers:
-            idx += 1
-        elif '=' in tok and tok.startswith('-'):
-            idx += 1
-        elif tok in {'--mca', '-mca'}:
-            idx += 3
-        elif tok in wrapper_flags_with_val:
-            idx += 2
-        elif tok.startswith('-'):
-            idx += 1
-        else:
-            tokens[idx] = solver_override
-            return ' '.join(tokens)
-
-    tokens.append(solver_override)
+    target_idx = find_executable_token_index(tokens)
+    if target_idx is not None:
+        tokens[target_idx] = solver_override
+    else:
+        tokens.append(solver_override)
     return ' '.join(tokens)
 
 
@@ -171,7 +147,6 @@ class CampaignManager:
         self.parameter_loader = ParameterLoader()
         self.validator = PreflightValidator()
         self.case_builder = CaseBuilder()
-        self.scheduler = Scheduler()
         self.runner = Runner()
         self.metadata_writer = MetadataWriter()
         self.summary_writer = SummaryWriter()
@@ -286,12 +261,11 @@ class CampaignManager:
             command_manifest: list[dict[str, Any]] = []
 
             def _residual_cb(eq: str, val: float, source_log: str, time_value: float | None) -> None:
-                nonlocal residual_points_case
                 residual_points_case.append({'equation': eq, 'initial_residual': val, 'source_log': source_log, 'time': time_value})
                 if residual_callback:
                     residual_callback(eq, val, source_log, time_value)
 
-            command_sequence = self._build_command_sequence(case, config, case_dir=built.case_dir)
+            command_sequence = self._build_command_sequence(case, config)
             if command_sequence:
                 result = self.runner.run_command_sequence(
                     case_dir=built.case_dir,
@@ -533,7 +507,7 @@ class CampaignManager:
 
         return status, executed_stages, total_substitutions
 
-    def _build_command_sequence(self, case, config: ProjectConfig, case_dir: Path | None = None) -> list[dict[str, str]]:
+    def _build_command_sequence(self, case, config: ProjectConfig) -> list[dict[str, str]]:
         runner_mode = case.config_parameters.get('cfg__runner_mode', config.runner_mode)
         if runner_mode == 'allrun':
             return [{'phase': 'run', 'label': 'Allrun', 'command': './Allrun', 'stage_label': 'allrun'}]
@@ -568,13 +542,15 @@ class CampaignManager:
             if solver_override:
                 if not commands:
                     return [solver_override]
-                known_solvers = {'foamRun', 'simpleFoam', 'pimpleFoam', 'interFoam', 'icoFoam', 'rhoPimpleFoam', 'buoyantPimpleFoam'}
                 aux_tools = {'blockMesh', 'checkMesh', 'decomposePar', 'reconstructPar', 'setFields', 'snappyHexMesh'}
 
                 updated: list[str] = []
                 replaced = False
                 for cmd in commands:
-                    if not replaced and any(tok in known_solvers for tok in cmd.split()):
+                    tokens = cmd.split()
+                    target_idx = find_executable_token_index(tokens)
+                    target_bin = Path(tokens[target_idx]).name if target_idx is not None else ''
+                    if not replaced and target_bin in KNOWN_SOLVERS:
                         updated.append(_replace_solver_in_command(cmd, solver_override))
                         replaced = True
                     else:
@@ -586,7 +562,9 @@ class CampaignManager:
                 updated = []
                 for cmd in commands:
                     tokens = cmd.split()
-                    if not replaced and tokens and tokens[0] not in aux_tools:
+                    target_idx = find_executable_token_index(tokens)
+                    target_bin = Path(tokens[target_idx]).name if target_idx is not None else ''
+                    if not replaced and tokens and target_bin not in aux_tools:
                         updated.append(_replace_solver_in_command(cmd, solver_override))
                         replaced = True
                     else:

@@ -81,6 +81,16 @@ class Runner:
         except OSError:
             pass
 
+    def _wait_and_force_kill(self, proc: subprocess.Popen[str], timeout: float) -> None:
+        try:
+            proc.wait(timeout=timeout)
+        except Exception:
+            self._kill_process_tree(proc, force=True)
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
     def run_command_sequence(
         self,
         case_dir: Path,
@@ -193,14 +203,7 @@ class Runner:
                 return_code = proc.wait()
             except Exception as exc:
                 self._kill_process_tree(proc, force=False)
-                try:
-                    proc.wait(timeout=2.0)
-                except (subprocess.TimeoutExpired, Exception):
-                    self._kill_process_tree(proc, force=True)
-                    try:
-                        proc.wait(timeout=1.0)
-                    except Exception:
-                        pass
+                self._wait_and_force_kill(proc, timeout=2.0)
                 if not status.error_type:
                     status.error_type = 'runner_exception'
                     status.error_message = f'Erro durante execução do comando: {exc}'
@@ -244,9 +247,6 @@ class Runner:
             status.error_type = 'interrupted'
             status.error_message = 'Execução cancelada pelo usuário.'
         elif overall_return != 0 or status.error_type is not None:
-            if not status.error_type:
-                status.error_type = 'command_failed'
-                status.error_message = status.error_message or 'Um ou mais comandos retornaram código diferente de zero.'
             status.status = 'error'
         else:
             status.status = 'completed'
@@ -266,19 +266,14 @@ class Runner:
                 return
             self._kill_process_tree(proc, force=False)
 
-        def _escalate() -> None:
-            try:
-                proc.wait(timeout=wait_timeout)
-            except (subprocess.TimeoutExpired, Exception):
-                self._kill_process_tree(proc, force=True)
-                try:
-                    proc.wait(timeout=1.0)
-                except Exception:
-                    pass
-
         if blocking:
-            _escalate()
+            self._wait_and_force_kill(proc, timeout=wait_timeout)
             return
         # A thread não-daemon continua o SIGKILL se o interpretador encerrar
         # antes do fim da espera (fechar a janela logo após Parar).
-        threading.Thread(target=_escalate, daemon=False, name='runner-stop').start()
+        threading.Thread(
+            target=self._wait_and_force_kill,
+            args=(proc, wait_timeout),
+            daemon=False,
+            name='runner-stop',
+        ).start()

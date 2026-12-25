@@ -21,8 +21,6 @@ from PySide6.QtWidgets import (
 class ExecutionTab(QWidget):
     open_case_requested = Signal(str)
     open_all_requested = Signal()
-    open_paraview_requested = open_case_requested
-    open_all_paraview_requested = open_all_requested
 
     STATUS_COLUMN = 1
 
@@ -45,7 +43,6 @@ class ExecutionTab(QWidget):
 
         self.case_outputs: dict[str, dict[str, str]] = {}
         self._pending_console_lines: deque[str] = deque()
-        self._active = False
         self._flush_timer = QTimer(self)
         self._flush_timer.setInterval(250)
         self._flush_timer.timeout.connect(self._flush_console)
@@ -60,10 +57,7 @@ class ExecutionTab(QWidget):
         layout.addLayout(buttons)
         layout.addWidget(self.console)
 
-        self.open_all_button.clicked.connect(self._emit_open_all)
-
-    def set_active(self, active: bool) -> None:
-        self._active = active
+        self.open_all_button.clicked.connect(self.open_all_requested)
 
     def clear_console(self) -> None:
         self.console.clear()
@@ -130,6 +124,3 @@ class ExecutionTab(QWidget):
                 widget.setEnabled(True)
         has_any_available = any(Path(p.get('foam_file', '')).is_file() for p in self.case_outputs.values())
         self.open_all_button.setEnabled(has_any_available)
-
-    def _emit_open_all(self) -> None:
-        self.open_all_requested.emit()

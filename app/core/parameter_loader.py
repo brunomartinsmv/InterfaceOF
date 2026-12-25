@@ -68,8 +68,8 @@ class ParameterLoader:
             secondary_df = secondary_df.rename(columns=normalized_secondary)
             if 'stage' not in secondary_df.columns:
                 secondary_df['stage'] = ''
-            secondary_df['variavel'] = secondary_df['variavel'].map(ensure_valid_token)
             self._validate_secondary_values(secondary_df)
+            secondary_df['variavel'] = secondary_df['variavel'].map(ensure_valid_token)
 
         cases = self._build_case_definitions(primary_df, secondary_df)
         return LoadedParameters(primary_df, secondary_df, cases, normalized_primary)
@@ -163,7 +163,8 @@ class ParameterLoader:
                 if not (tempo >= 0.0) or pd.isna(tempo):
                     raise ValueError(f'Tempo negativo ou inválido no CSV secundário para o caso {case_key!r}: {tempo}')
 
-                label = str(row.get('stage', '')).strip()
+                raw_stage = row.get('stage', '')
+                label = '' if pd.isna(raw_stage) else str(raw_stage).strip()
                 if tempo not in tempo_groups:
                     tempo_groups[tempo] = {'label': label, 'changes': []}
                 elif label and not tempo_groups[tempo]['label']:
