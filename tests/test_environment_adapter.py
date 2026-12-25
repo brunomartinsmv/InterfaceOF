@@ -38,3 +38,23 @@ def test_environment_adapter_build_activation_lines():
     )
     lines = adapter.build_activation_lines(config)
     assert any("source /opt/openfoam/etc/bashrc" in line for line in lines)
+
+
+def test_environment_adapter_probes_solver_not_wrapper():
+    adapter = EnvironmentAdapter()
+    config = ProjectConfig(
+        internal_stage_commands=[
+            "mpirun -np 4 missingOpenFoamSolver -parallel",
+            "env -u FOO BAR=1 missingPimpleFoam",
+            "srun -u -n 2 missingInterFoam",
+        ]
+    )
+    assert adapter._configured_stage_commands(config) == [
+        "missingOpenFoamSolver",
+        "missingPimpleFoam",
+        "missingInterFoam",
+    ]
+    assert adapter.openfoam_on_path(config) is False
+    probe = adapter.probe_openfoam(config)
+    assert probe.ok is False
+    assert "missingOpenFoamSolver" in probe.detail

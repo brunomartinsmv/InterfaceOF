@@ -12,6 +12,47 @@ from pathlib import Path
 from app.models.project_config import ProjectConfig
 
 
+COMMAND_WRAPPERS = {'mpirun', 'mpiexec', 'srun', 'runApplication', 'runParallel', 'time', 'env'}
+WRAPPER_FLAGS_WITH_VAL = {
+    '-np', '-n', '-N', '-c', '--nprocs', '-nprocs',
+    '-x', '-env', '--env',
+    '--bind-to', '--map-by', '--rank-by',
+    '-hostfile', '--hostfile', '-machinefile', '--machinefile',
+    '-H', '-host', '--host',
+    '-wd', '-wdir', '-path',
+}
+WRAPPER_SPECIFIC_FLAGS_WITH_VAL = {
+    'env': {'-u', '--unset', '-C', '--chdir'},
+    'runApplication': {'-s', '-l'},
+    'runParallel': {'-s', '-l'},
+    'time': {'-f', '--format', '-o', '--output'},
+}
+
+
+def find_executable_token_index(tokens: list[str]) -> int | None:
+    """Retorna o índice do executável alvo em um comando, pulando wrappers e suas flags."""
+    idx = 0
+    active_wrapper: str | None = None
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if '=' in tok and not tok.startswith('-'):
+            idx += 1
+        elif Path(tok).name in COMMAND_WRAPPERS:
+            active_wrapper = Path(tok).name
+            idx += 1
+        elif tok in {'--mca', '-mca'}:
+            idx += 3
+        elif tok in WRAPPER_FLAGS_WITH_VAL or (
+            active_wrapper is not None and tok in WRAPPER_SPECIFIC_FLAGS_WITH_VAL.get(active_wrapper, ())
+        ):
+            idx += 2
+        elif tok.startswith('-'):
+            idx += 1
+        else:
+            return idx
+    return None
+
+
 @dataclass(slots=True)
 class OpenFOAMProbe:
     ok: bool
@@ -74,7 +115,7 @@ class EnvironmentAdapter:
         system = self.host_kind()
         shell_flag = '-ic' if interactive else '-c'
 
-        shell = (getattr(config, 'shell_executable', None) or getattr(config, 'custom_shell', None) or '').strip()
+        shell = (config.shell_executable or '').strip()
 
         if system in {'macos', 'linux'}:
             if shell:
@@ -300,7 +341,22 @@ class EnvironmentAdapter:
 
         commands: list[str] = []
         for raw_command in raw_commands or ['foamRun']:
-            tokens = shlex.split(str(raw_command).strip())
-            if tokens and tokens[0] not in commands:
-                commands.append(tokens[0])
+            text = str(raw_command).strip()
+            if not text:
+                continue
+            try:
+                tokens = shlex.split(text)
+            except ValueError:
+                tokens = text.split()
+            if not tokens:
+                continue
+            target_idx = find_executable_token_index(tokens)
+            if target_idx is not None:
+                executable = tokens[target_idx]
+            elif '=' not in tokens[0]:
+                executable = tokens[0]
+            else:
+                continue
+            if executable not in commands:
+                commands.append(executable)
         return commands or ['foamRun']

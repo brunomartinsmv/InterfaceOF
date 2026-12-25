@@ -5,9 +5,7 @@ from pathlib import Path
 import pytest
 
 from app.core.campaign_manager import CampaignManager
-from app.models.case_definition import CaseDefinition
 from app.models.project_config import ProjectConfig
-from app.models.stage_event import StageChange, StageEvent
 
 
 def test_campaign_manager_rejects_allrun_with_stages():
@@ -83,13 +81,14 @@ def test_campaign_manager_multistage_log_numbering_and_isolation():
 
         # Verify logs are uniquely indexed and not overwritten
         # 001_setup, 002_stage_initial, 003_stage_stg1, 004_post
-        assert len(log_files) >= 3
+        assert len(log_files) == 4
         assert any("001_setup" in name for name in log_files)
         assert any("002_stage" in name for name in log_files)
         assert any("003_stage" in name for name in log_files)
+        assert any("004_post" in name for name in log_files)
 
         # Verify statuses
         assert len(manager.statuses) == 1
         status = manager.statuses[0]
         assert status.status == "completed"
-        assert status.metrics["executed_stages"] >= 1
+        assert status.metrics["executed_stages"] == 2

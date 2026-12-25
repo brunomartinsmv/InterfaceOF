@@ -68,3 +68,40 @@ def test_parameter_loader_descending_time():
 
         with pytest.raises(ValueError, match="Tempo decrescente detectado"):
             loader.load(primary_csv, secondary_csv)
+
+
+def test_parameter_loader_rejects_empty_secondary_variavel():
+    loader = ParameterLoader()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        primary_csv = Path(tmpdir) / "primary.csv"
+        primary_csv.write_text("nome_do_caso,visc\ncase_01,1e-6\n", encoding="utf-8")
+
+        secondary_csv = Path(tmpdir) / "secondary.csv"
+        secondary_csv.write_text(
+            "nome_do_caso,tempo,variavel,valor\n"
+            "case_01,1.0,,10\n",
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError, match="campos vazios"):
+            loader.load(primary_csv, secondary_csv)
+
+
+def test_parameter_loader_blank_stage_uses_default_or_peer_label():
+    loader = ParameterLoader()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        primary_csv = Path(tmpdir) / "primary.csv"
+        primary_csv.write_text("nome_do_caso,visc,u\ncase_01,1e-6,1.0\n", encoding="utf-8")
+
+        secondary_csv = Path(tmpdir) / "secondary.csv"
+        secondary_csv.write_text(
+            "nome_do_caso,tempo,stage,variavel,valor\n"
+            "case_01,0.5,,visc,2e-6\n"
+            "case_01,0.5,ramp_up,u,2.0\n"
+            "case_01,1.0,,visc,3e-6\n",
+            encoding="utf-8",
+        )
+
+        loaded = loader.load(primary_csv, secondary_csv)
+        stages = loaded.cases[0].stages
+        assert [s.stage_label for s in stages] == ["ramp_up", "stage_2"]

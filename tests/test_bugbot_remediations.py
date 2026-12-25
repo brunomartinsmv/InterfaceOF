@@ -1,18 +1,21 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 from app.core.campaign_manager import CampaignManager, read_controldict_endtime, update_controldict_for_stage
 from app.core.environment_adapter import EnvironmentAdapter
 from app.core.parameter_loader import LoadedParameters, ParameterLoader
-from app.core.preflight_validator import PreflightReport, PreflightValidator
-from app.core.runner import Runner
-from app.gui.tabs_monitor import MonitorTab
+from app.core.preflight_validator import PreflightValidator
+from app.core.runner import Runner, RunnerResult
 from app.models.case_definition import CaseDefinition
 from app.models.project_config import ProjectConfig
 from app.models.run_status import RunStatus
-from app.models.stage_event import StageChange, StageEvent
 
 
 def test_read_controldict_endtime():
@@ -87,6 +90,19 @@ def test_solver_override_preserves_wrappers():
     config4 = ProjectConfig(internal_stage_commands=["mpirun -np 4 -wdir /cases/bubbleFoam mySolver -parallel"])
     cmds4 = manager._stage_commands(case, config4)
     assert cmds4 == ["mpirun -np 4 -wdir /cases/bubbleFoam interFoam -parallel"]
+
+    # Wrapped aux tools must be skipped in favor of the custom solver command
+    config5 = ProjectConfig(
+        internal_stage_commands=[
+            "mpirun -np 4 snappyHexMesh -overwrite",
+            "mpirun -np 4 myCustomSolver -parallel",
+        ]
+    )
+    cmds5 = manager._stage_commands(case, config5)
+    assert cmds5 == [
+        "mpirun -np 4 snappyHexMesh -overwrite",
+        "mpirun -np 4 interFoam -parallel",
+    ]
 
 
 def test_secondary_events_merged_across_whitespace_case_names():
@@ -166,28 +182,35 @@ def test_mean_wall_clock_time_divides_by_executed_cases():
     assert metrics["campaign_wall_clock_seconds_mean"] == 10.0
 
 
-def test_solver_and_processors_defaults_reported_cleanly():
-    config = ProjectConfig(default_solver="simpleFoam", n_processors=8)
-    case = CaseDefinition(
-        case_name="case_default",
-        template_parameters={},
-        config_parameters={},
-    )
-    # Check that when metrics are set, default_solver is simpleFoam and n_processors is 8
-    solver_override = case.config_parameters.get('cfg__solver')
-    if solver_override:
-        resolved_solver = str(solver_override).strip()
-    elif config.default_solver:
-        resolved_solver = str(config.default_solver).strip()
-    elif config.internal_stage_commands:
-        resolved_solver = config.internal_stage_commands[0].split()[0]
-    else:
-        resolved_solver = 'foamRun'
+def test_solver_and_processors_defaults_reported_cleanly(monkeypatch):
+    manager = CampaignManager()
 
-    resolved_procs = str(case.config_parameters.get('cfg__n_processors', config.n_processors))
-    assert resolved_solver == "simpleFoam"
-    assert isinstance(resolved_solver, str)
-    assert resolved_procs == "8"
+    def fake_run(*_args, **kwargs):
+        status = RunStatus(case_name=kwargs.get("case_name", "case_default"), status="completed")
+        return RunnerResult(return_code=0, status=status)
+
+    monkeypatch.setattr(manager.runner, "run_command_sequence", fake_run)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base_dir = Path(tmpdir) / "base"
+        (base_dir / "system").mkdir(parents=True)
+        (base_dir / "system" / "controlDict").write_text("endTime 1.0;\n", encoding="utf-8")
+        csv_file = Path(tmpdir) / "cases.csv"
+        csv_file.write_text("nome_do_caso\ncase_default\n", encoding="utf-8")
+        config = ProjectConfig(
+            base_case_dir=base_dir,
+            primary_csv=csv_file,
+            output_dir=Path(tmpdir) / "output",
+            default_solver="simpleFoam",
+            n_processors=8,
+            internal_setup_commands=[],
+            internal_stage_commands=["simpleFoam"],
+            internal_post_commands=[],
+        )
+        manager.run_campaign(config)
+
+    assert manager.statuses[0].metrics["solver"] == "simpleFoam"
+    assert manager.statuses[0].metrics["n_processors"] == "8"
 
 
 def test_pending_cancellation_not_cleared_by_campaign_manager():
@@ -234,6 +257,7 @@ def test_runner_detects_fatal_output_with_zero_exit_code():
 
 def test_monitor_tab_previews_cached_timestep_in_iteration_mode():
     from PySide6.QtWidgets import QApplication
+    from app.gui.tabs_monitor import MonitorTab
     _app = QApplication.instance() or QApplication(['-platform', 'offscreen'])
     monitor = MonitorTab()
     monitor.set_plot_config(time_stride=0.0, iteration_stride=1)
@@ -254,9 +278,8 @@ def test_environment_adapter_honors_shell_executable_on_native_unix():
 
 def test_template_engine_replaces_marker_inside_quoted_url_with_slashes():
     from app.core.template_engine import TemplateEngine
-    from app.core.marker_scanner import MarkerScanner, strip_comments
+    from app.core.marker_scanner import strip_comments
     engine = TemplateEngine()
-    scanner = MarkerScanner()
     with tempfile.TemporaryDirectory() as tmpdir:
         case_dir = Path(tmpdir)
         test_file = case_dir / "system" / "controlDict"
@@ -289,27 +312,6 @@ def test_preflight_validator_rejects_empty_cases_list():
         assert any("Nenhum caso definido" in issue.message for issue in report.issues)
 
 
-def test_runner_stop_case_nonblocking():
-    runner = Runner()
-    with tempfile.TemporaryDirectory() as tmpdir:
-        case_dir = Path(tmpdir)
-        (case_dir / "logs").mkdir()
-        config = ProjectConfig()
-        import time
-        # Run a long sleep command in a thread
-        import threading
-        cmd_seq = [{"phase": "run", "label": "sleepCmd", "command": "sleep 10"}]
-        t = threading.Thread(target=runner.run_command_sequence, args=(case_dir, cmd_seq, config, "case_test"))
-        t.start()
-        time.sleep(0.3)
-        # Calling stop_case should be non-blocking and return quickly
-        start_t = time.time()
-        runner.stop_case(wait_timeout=3.0, blocking=False)
-        duration = time.time() - start_t
-        assert duration < 1.0
-        t.join(timeout=5.0)
-
-
 def test_campaign_manager_preserves_negative_last_simulated_time():
     manager = CampaignManager()
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -324,77 +326,52 @@ def test_campaign_manager_preserves_negative_last_simulated_time():
         assert res.status.last_simulated_time == -1.0
 
 
-def test_blocking_stop_reaps_process_that_ignores_sigterm():
-    import subprocess
-    import sys
-    import time
-
+@contextmanager
+def _sigterm_ignoring_runner():
     runner = Runner()
-    ready = Path(tempfile.mkdtemp()) / "ready"
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "import pathlib, signal, sys, time\n"
-            "path = pathlib.Path(sys.argv[1])\n"
-            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-            "path.write_text('ignoring')\n"
-            "time.sleep(30)\n",
-            str(ready),
-        ],
-        start_new_session=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        deadline = time.monotonic() + 5
-        while not ready.is_file() or ready.read_text(encoding="utf-8") != "ignoring":
-            if time.monotonic() > deadline:
-                raise AssertionError("process did not install the SIGTERM handler")
-            time.sleep(0.02)
-        runner._process = proc
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ready = Path(tmpdir) / "ready"
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import pathlib, signal, sys, time\n"
+                "path = pathlib.Path(sys.argv[1])\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "path.write_text('ignoring')\n"
+                "time.sleep(30)\n",
+                str(ready),
+            ],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not ready.is_file() or ready.read_text(encoding="utf-8") != "ignoring":
+                if time.monotonic() > deadline:
+                    raise AssertionError("process did not install the SIGTERM handler")
+                time.sleep(0.02)
+            runner._process = proc
+            yield runner, proc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
+
+def test_blocking_stop_reaps_process_that_ignores_sigterm():
+    with _sigterm_ignoring_runner() as (runner, proc):
         started = time.monotonic()
         runner.stop_case(wait_timeout=0.2, blocking=True)
         elapsed = time.monotonic() - started
         assert proc.poll() is not None
         assert elapsed >= 0.15
         assert elapsed < 2.5
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=2)
 
 
 def test_nonblocking_stop_escalates_on_a_nondaemon_thread():
-    import subprocess
-    import sys
-    import threading
-    import time
-
-    runner = Runner()
-    ready = Path(tempfile.mkdtemp()) / "ready"
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "import pathlib, signal, sys, time\n"
-            "path = pathlib.Path(sys.argv[1])\n"
-            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-            "path.write_text('ignoring')\n"
-            "time.sleep(30)\n",
-            str(ready),
-        ],
-        start_new_session=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        deadline = time.monotonic() + 5
-        while not ready.is_file() or ready.read_text(encoding="utf-8") != "ignoring":
-            if time.monotonic() > deadline:
-                raise AssertionError("process did not install the SIGTERM handler")
-            time.sleep(0.02)
-        runner._process = proc
+    with _sigterm_ignoring_runner() as (runner, proc):
         started = time.monotonic()
         runner.stop_case(wait_timeout=0.2, blocking=False)
         assert time.monotonic() - started < 0.2
@@ -403,10 +380,6 @@ def test_nonblocking_stop_escalates_on_a_nondaemon_thread():
         assert stop_threads[0].daemon is False
         proc.wait(timeout=3)
         assert proc.poll() is not None
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=2)
 
 
 def test_close_event_stops_the_solver_on_the_calling_thread():
@@ -445,8 +418,6 @@ def test_close_event_stops_the_solver_on_the_calling_thread():
 
 
 def test_campaign_aggregation_keeps_negative_simulated_time(monkeypatch):
-    from app.core.runner import RunnerResult
-
     manager = CampaignManager()
 
     def fake_run(*_args, **kwargs):
